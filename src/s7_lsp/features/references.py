@@ -78,21 +78,22 @@ def get_references(
         else:
             pattern = re.compile(r"\b" + re.escape(symbol.name) + r"\b", re.IGNORECASE)
 
-        # Another block in the file may have its own variable of the same name.
-        # Outside the defining block only a member access can be this variable.
-        block = symbol_table.get_block_at(target_uri, symbol.definition_range_start_line)
-        block_lines = (
-            (block.definition_range_start_line, block.definition_range_end_line)
-            if block is not None
-            else None
-        )
         locations = _find_occurrences(
-            target_source,
-            pattern,
-            target_uri,
-            quoted_identifier=symbol.name,
-            block_lines=block_lines,
+            target_source, pattern, target_uri, quoted_identifier=symbol.name
         )
+        block = symbol_table.get_block_at(target_uri, symbol.definition_range_start_line)
+        if block is not None:
+            # Another block in the file may have its own variable of the same name.
+            masked = mask_non_code(target_source, quoted_identifier=symbol.name).splitlines()
+            rows = target_source.splitlines()
+            locations = [
+                loc
+                for loc in locations
+                if block.definition_range_start_line
+                <= loc.range.start.line
+                <= block.definition_range_end_line
+                or _can_be_variable(symbol, loc, rows, masked, scope_manager)
+            ]
 
         if include_declaration:
             decl_location = _symbol_location(symbol)
@@ -126,28 +127,16 @@ def get_references(
 
 
 def _find_occurrences(
-    source: str,
-    pattern: re.Pattern,
-    uri: str,
-    *,
-    quoted_identifier: str | None = None,
-    block_lines: tuple[int, int] | None = None,
+    source: str, pattern: re.Pattern, uri: str, *, quoted_identifier: str | None = None
 ) -> list[lsp.Location]:
-    """Scan *source* line-by-line for *pattern* and return LSP Location objects.
-
-    When *block_lines* (first, last; inclusive) is given, a match on any other
-    line only counts if it follows a dot, as in ``"DB".member``.
-    """
+    """Scan *source* line-by-line for *pattern* and return LSP Location objects."""
     if not source:
         return []
     locations: list[lsp.Location] = []
     masked = mask_non_code(source, quoted_identifier=quoted_identifier)
     for line_num, line_text in enumerate(masked.splitlines()):
-        in_block = block_lines is None or block_lines[0] <= line_num <= block_lines[1]
         for match in pattern.finditer(line_text):
             start_char = match.start()
-            if not in_block and not line_text[:start_char].endswith((".", '."')):
-                continue
             end_char = match.end()
             locations.append(
                 lsp.Location(
@@ -159,6 +148,97 @@ def _find_occurrences(
                 )
             )
     return locations
+
+
+# What follows a name that gets a value: "Speed :=", "Speed =>", "Speed[1].x :="
+_ASSIGNED_RE = re.compile(r'"?(?:\s*\[[^\]]*\]|\s*\.\s*\w*)*\s*(?::=|=>)')
+
+
+def _can_be_variable(
+    symbol: VariableSymbol,
+    location: lsp.Location,
+    rows: list[str],
+    masked: list[str],
+    scope_manager: ScopeManager,
+) -> bool:
+    """Tell whether a match outside the block of *symbol* can be that variable.
+
+    It can after a dot (``#motor.Speed``), as a named parameter
+    (``#motor(Speed := 3)``) and as a start value (``Speed := 3``). A match that
+    belongs to something unknown is kept: an extra result is safer than a
+    missing one.
+    """
+    line = location.range.start.line
+    start = location.range.start.character
+    if start > 0 and rows[line][start - 1] == '"':
+        start -= 1
+    if rows[line][start] == "#" or rows[line][:start].endswith("#"):
+        return False  # always a variable of its own block
+
+    code_before = masked[line][:start].rstrip()
+    previous = line
+    while not code_before and previous > 0:
+        previous -= 1
+        code_before = masked[previous].rstrip()
+    if code_before.endswith(".") and not code_before.endswith(".."):
+        return _is_member(symbol, rows[line][:start], line, location.uri, scope_manager)
+
+    if not _ASSIGNED_RE.match(masked[line], location.range.end.character):
+        return False
+
+    bracket = _open_bracket(masked, line, start)
+    if bracket is None:
+        # A start value in a data block, or an assignment without '#'.
+        own = scope_manager.resolve_name(symbol.name, location.uri, line)
+        return not isinstance(own, VariableSymbol)
+
+    # The name in front of the bracket can be on an earlier line.
+    line, end = bracket
+    while line > 0 and not rows[line][:end].strip():
+        line -= 1
+        end = len(rows[line])
+    callee = rows[line][:end].rstrip()
+    if not callee or (masked[line][len(callee) - 1] == " " and callee[-1] != '"'):
+        return True  # there is a comment in between
+    return _is_member(symbol, f"{callee}.", line, location.uri, scope_manager)
+
+
+def _is_member(
+    symbol: VariableSymbol, path: str, line: int, uri: str, scope_manager: ScopeManager
+) -> bool:
+    """Tell whether the member of *path*, which ends with a dot, can be *symbol*."""
+    info = word_at_position(f'{path}"{symbol.name}"', 0, len(path))
+    if info is None or len(info.chain) < 2:
+        return True
+
+    # word_at_position() stops at a space around a dot, so the path can be cut off.
+    head = len(path)
+    for part in reversed(info.chain[:-1]):
+        head = path.rfind(part, 0, head)
+    if path[:head].rstrip().endswith("."):
+        return True
+
+    member = scope_manager.resolve_member_chain(info.chain, uri, line)
+    return member is None or member == symbol
+
+
+def _open_bracket(masked: list[str], line: int, end: int) -> tuple[int, int] | None:
+    """Return the position of the '(' that is still open before *end*, if any."""
+    depth = 0
+    while line >= 0:
+        for char in range(end - 1, -1, -1):
+            token = masked[line][char]
+            if token == ";":
+                return None
+            if token == ")":
+                depth += 1
+            elif token == "(":
+                if depth == 0:
+                    return line, char
+                depth -= 1
+        line -= 1
+        end = len(masked[line]) if line >= 0 else 0
+    return None
 
 
 def _symbol_location(symbol) -> lsp.Location:

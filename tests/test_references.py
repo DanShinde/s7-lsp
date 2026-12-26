@@ -498,3 +498,132 @@ def test_references_skip_same_name_in_other_block():
 
 def test_references_on_db_member_keep_uses_in_other_blocks():
     assert _same_name_references(2, 7) == [(2, 6), (20, 23)]
+
+
+# The example from the review of #51.
+_INSTANCE_SOURCE = """\
+FUNCTION_BLOCK "Motor"
+   VAR_INPUT
+      Speed : Int;
+   END_VAR
+BEGIN
+   ;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "Valve"
+   VAR_INPUT
+      Speed : Int;
+   END_VAR
+BEGIN
+   ;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "Plant"
+   VAR
+      m : "Motor";
+      v : "Valve";
+      motors : Array[1..2] of "Motor";
+      valves : Array[1..2] of "Valve";
+      Speed : Int;
+   END_VAR
+BEGIN
+{body}
+END_FUNCTION_BLOCK
+"""
+
+
+def _references_in(source: str, body_line: int) -> list[int]:
+    """Search from ``Speed`` in line 2 and return the lines from *body_line* on."""
+    doc = parse_scl(source, _URI_A)
+    symbols = SymbolTable()
+    symbols.add_from_document(_URI_A, doc.blocks)
+    lines = _lines(get_references(doc, _pos(2, 7), source, symbols))
+    assert [line for line in lines if line < body_line] == [2]
+    return [line - body_line for line in lines if line >= body_line]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("   #m(Speed := 3);", [0]),
+        ("   #v(Speed := 3);", []),
+        ("   #m.Speed := 1;", [0]),
+        ("   #v.Speed := 1;", []),
+        ("   #m(\n      Speed := 3\n   );", [1]),
+        ("   #v(\n      Speed := 3\n   );", []),
+        ("   #m\n   (Speed := 3);", [1]),
+        ("   #v\n   (Speed := 3);", []),
+        ("   #m(Speed := (1 + 2) * #v.Speed);", [0]),
+        ("   #motors[1](Speed := 3);", [0]),
+        ("   #valves[1](Speed := 3);", []),
+        ("   #motors[#v.Speed].Speed := 3;", [0]),
+        ("   #valves[1].Speed := 3;", []),
+        ("   #Speed := 3;", []),
+        ("   Speed := 3;", []),
+        ("   #m(Speed := #Speed);", [0]),
+    ],
+)
+def test_references_outside_block_follow_the_instance_type(body, expected):
+    assert _references_in(_INSTANCE_SOURCE.replace("{body}", body), 25) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "   #m . Speed := 3;",
+        "   #m\n      .Speed := 3;",
+        '   "M_DB"(Speed := 3);',
+        "   #unknown(Speed := 3);",
+        "   #unknown.Speed := 3;",
+        "   #m (* motor *) (Speed := 3);",
+    ],
+)
+def test_references_keep_a_use_with_an_unresolved_owner(body):
+    source = _INSTANCE_SOURCE.replace("{body}", body)
+    line = next(i for i, row in enumerate(body.split("\n")) if "Speed" in row)
+    assert _references_in(source, 25) == [line]
+
+
+def test_references_outside_block_with_a_quoted_name():
+    body = '   #m."Speed" := 1;\n   #v."Speed" := 1;\n   #m("Speed" := 3);\n   #v("Speed" := 3);'
+    source = _INSTANCE_SOURCE.replace("{body}", body)
+    assert _references_in(source, 25) == [0, 2]
+
+
+def test_references_keep_start_values_in_an_instance_db():
+    source = """\
+FUNCTION_BLOCK "Motor"
+   VAR_INPUT
+      Speed : Int;
+   END_VAR
+BEGIN
+   ;
+END_FUNCTION_BLOCK
+
+DATA_BLOCK "M_DB"
+"Motor"
+BEGIN
+   Speed := 5;
+END_DATA_BLOCK
+"""
+    assert _references_in(source, 7) == [4]
+
+
+def test_references_keep_fields_in_a_udt_initializer():
+    source = """\
+TYPE "U"
+   STRUCT
+      Speed : Int;
+   END_STRUCT;
+END_TYPE
+
+FUNCTION_BLOCK "Plant"
+   VAR
+      Speed : Int;
+      u : "U" := (Speed := 3);
+   END_VAR
+BEGIN
+   ;
+END_FUNCTION_BLOCK
+"""
+    assert _references_in(source, 5) == [4]
