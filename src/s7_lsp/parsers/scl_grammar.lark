@@ -127,8 +127,14 @@ ident_list: (IDENT | QUOTED_IDENT) ("," (IDENT | QUOTED_IDENT))*
 // "statConParam : TCON_IP_v4 := (ConnectionType := 19, LocalPort := 123);"
 var_init: ":=" expr
         | ":=" struct_literal
+        | ":=" array_literal
 
 struct_literal: "(" struct_field_init ("," struct_field_init)* ")"
+
+// Array-typed variables take a bracketed list of initial values. In
+// "[10(0)]" or "[2(TRUE), FALSE]", "count(value)" repeats a value; expr
+// already reads that as a call, so it needs no rule of its own.
+array_literal: "[" expr ("," expr)* "]"
 
 struct_field_init: (VAR_NAME | QUOTED_IDENT) ":=" expr
 

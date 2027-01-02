@@ -1006,6 +1006,26 @@ END_FUNCTION_BLOCK
     assert doc.diagnostics == []
 
 
+def test_array_literal_default_value_parses():
+    """Catches: rejecting the bracketed initial values of an array variable,
+    including the "count(value)" repeat factor, e.g. "[1, 2, 3]" or
+    "[10(0)]"."""
+    source = """\
+FUNCTION_BLOCK "TestFB"
+    VAR
+        Setpoints : Array[1..3] of Int := [1, 2, 3];
+        Buffer : Array[0..9] of Byte := [10(0)];
+        Flags : Array[0..2] of Bool := [2(TRUE), FALSE];
+    END_VAR
+END_FUNCTION_BLOCK
+"""
+    doc = parse_scl(source, _SCL_URI)
+    assert doc.diagnostics == []
+    decls = doc.blocks[0].var_sections[0].declarations
+    assert [d.name for d in decls] == ["Setpoints", "Buffer", "Flags"]
+    assert all(d.has_default for d in decls)
+
+
 def test_chained_assignment_parses():
     """A single statement may assign the same value to multiple targets,
     e.g. "a := b := c := FALSE;" (sets a, b, and c all to FALSE)."""
